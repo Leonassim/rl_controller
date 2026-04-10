@@ -1,4 +1,5 @@
 #include "utils.h"
+#include <algorithm>
 #include <Eigen/src/Core/Matrix.h>
 #include <cstddef>
 #include <mc_rtc/logging.h>
@@ -61,14 +62,11 @@ void utils::run_rl_state(mc_control::fsm::Controller & ctl_, std::string state_n
         {
           auto endTime = std::chrono::high_resolution_clock::now();
           auto duration = std::chrono::duration_cast<std::chrono::microseconds>(endTime - startTime);
-          
           double currentTime = std::chrono::duration<double>(
             std::chrono::high_resolution_clock::now().time_since_epoch()).count();
           double avgFreq = static_cast<double>(stepCount_) / (currentTime - startTime_);
-          
-          const char* mode = ctl.useAsyncInference_ ? "async" : "sync";
-          mc_rtc::log::info("{} Step {} ({}): inference time = {} μs, avg policy freq = {:.1f} Hz",
-                            state_name, stepCount_, mode, duration.count(), avgFreq);
+          (void) duration;
+          (void) avgFreq;
         }
       }    
     }
@@ -79,11 +77,21 @@ void utils::run_rl_state(mc_control::fsm::Controller & ctl_, std::string state_n
       ctl.phase_ = fmod(syncPhase_ * ctl.phaseFreq_ * 2.0 * M_PI, 2.0 * M_PI);
       if(syncTime_ >= ctl.policyPeriodMs/1000)
       {
-        // syncTime_ -=ctl.timeStep;
-        // // mc_rtc::log::info("FREQ: {:.1f} Hz", 1.0 / (syncTime_));
+        stepCount_++;
         ctl.currentObservation_ = getCurrentObservation(ctl);
         ctl.currentAction_ = ctl.rlPolicy_->predict(ctl.currentObservation_);
+        ctl.latestAction_ = ctl.currentAction_;
         applyAction(ctl, ctl.currentAction_);
+        if(ctl.logTiming_ && (stepCount_ % ctl.timingLogInterval_ == 0))
+        {
+          auto endTime = std::chrono::high_resolution_clock::now();
+          auto duration = std::chrono::duration_cast<std::chrono::microseconds>(endTime - startTime);
+          double currentTime = std::chrono::duration<double>(
+            std::chrono::high_resolution_clock::now().time_since_epoch()).count();
+          double avgFreq = static_cast<double>(stepCount_) / (currentTime - startTime_);
+          (void) duration;
+          (void) avgFreq;
+        }
         syncTime_ = 0.0;
       }
     }
@@ -372,6 +380,7 @@ Eigen::VectorXd utils::getCurrentObservation(mc_control::fsm::Controller & ctl_)
       Eigen::VectorXd reorderedPos = ctl.policySimulatorHandling_->reorderJointsToSimulator(ctl.currentPos, ctl.dofNumber);
       Eigen::VectorXd reorderedVel = ctl.policySimulatorHandling_->reorderJointsToSimulator(ctl.currentVel, ctl.dofNumber);
       Eigen::VectorXd reorderedQZero = ctl.policySimulatorHandling_->reorderJointsToSimulator(ctl.q_zero_vector, ctl.dofNumber);
+      Eigen::VectorXd reorderedActionScale = ctl.policySimulatorHandling_->reorderJointsToSimulator(ctl.actionScaleVec, ctl.dofNumber);
       for(size_t i = 0; i < ctl.usedJoints_simuOrder.size(); ++i)
       {
         int idx = ctl.usedJoints_simuOrder[i];
@@ -395,11 +404,85 @@ Eigen::VectorXd utils::getCurrentObservation(mc_control::fsm::Controller & ctl_)
           mc_rtc::log::error("Past action index {} out of bounds for size {}", idx, ctl.a_simuOrder.size());
           ctl.legAction(i) = 0.0;
         } else {
-          // here storing raw policy outputs, not scaled joint deltas
-          ctl.legAction(i) = (std::abs(ctl.actionScale) > 1e-9) ? ctl.a_simuOrder(idx) / ctl.actionScale : 0.0;
+          const double actionScaleForJoint = idx < reorderedActionScale.size() ? reorderedActionScale(idx) : ctl.actionScale;
+          ctl.legAction(i) = (std::abs(actionScaleForJoint) > 1e-9)
+                                 ? ctl.a_simuOrder(idx) / actionScaleForJoint
+                                 : 0.0;
         }
       }
       obs.segment(36, 12) = ctl.legAction;
+      break;
+    }
+    case 4:
+    {
+      const auto & floatingBaseBody = robot.mb().body(0).name();
+      Eigen::Vector3d baseLinVelW = robot.bodyVelW(floatingBaseBody).linear();
+      Eigen::Matrix3d baseRot = imu.orientation().toRotationMatrix().normalized();
+      Eigen::Vector3d gravity(0, 0, -9.81);
+
+      ctl.baseAngVel = imu.angularVelocity();
+      ctl.projected_gravity = (baseRot.transpose() * gravity).normalized();
+      ctl.baseLinVel = baseRot.transpose() * baseLinVelW;
+
+      Eigen::VectorXd trainingJointPos = Eigen::VectorXd::Zero(static_cast<Eigen::Index>(ctl.trainingJointToMcRtcIdx.size()));
+      Eigen::VectorXd trainingJointVel = Eigen::VectorXd::Zero(static_cast<Eigen::Index>(ctl.trainingJointToMcRtcIdx.size()));
+      Eigen::VectorXd policyAction = Eigen::VectorXd::Zero(static_cast<Eigen::Index>(ctl.policyJointToMcRtcIdx.size()));
+
+      for(size_t i = 0; i < ctl.trainingJointToMcRtcIdx.size(); ++i)
+      {
+        const int idx = ctl.trainingJointToMcRtcIdx[i];
+        if(idx < 0)
+        {
+          continue;
+        }
+        if(idx >= ctl.currentPos.size() || idx >= ctl.q_zero_vector.size() || idx >= ctl.currentVel.size())
+        {
+          mc_rtc::log::error("Training joint index {} out of bounds for robot vectors", idx);
+          continue;
+        }
+        trainingJointPos(static_cast<Eigen::Index>(i)) = ctl.currentPos(idx) - ctl.q_zero_vector(idx);
+        trainingJointVel(static_cast<Eigen::Index>(i)) = ctl.currentVel(idx);
+      }
+
+      for(size_t i = 0; i < ctl.policyJointToMcRtcIdx.size(); ++i)
+      {
+        const int idx = ctl.policyJointToMcRtcIdx[i];
+        if(idx < 0)
+        {
+          continue;
+        }
+        if(idx >= ctl.a_vector.size() || idx >= ctl.actionScaleVec.size())
+        {
+          mc_rtc::log::error("Past action index {} out of bounds for robot action vectors", idx);
+          continue;
+        }
+        const double actionScaleForJoint = ctl.actionScaleVec(idx);
+        policyAction(static_cast<Eigen::Index>(i)) =
+          (std::abs(actionScaleForJoint) > 1e-9) ? ctl.a_vector(idx) / actionScaleForJoint : 0.0;
+      }
+
+      const Eigen::Index trainingDim = static_cast<Eigen::Index>(trainingJointPos.size());
+      const Eigen::Index actionDim = static_cast<Eigen::Index>(policyAction.size());
+      const Eigen::Index expectedObsSize = 3 + 3 + trainingDim + trainingDim + actionDim + 3 + 3;
+
+      if(obs.size() != expectedObsSize)
+      {
+        mc_rtc::log::error("RHPS1 observation expects {} values, got {}", expectedObsSize, obs.size());
+        return Eigen::VectorXd::Zero(obs.size());
+      }
+
+      obs.segment(0, 3) = ctl.baseAngVel;
+      obs.segment(3, 3) = ctl.projected_gravity;
+      Eigen::Index offset = 6;
+      obs.segment(offset, trainingDim) = trainingJointPos;
+      offset += trainingDim;
+      obs.segment(offset, trainingDim) = trainingJointVel;
+      offset += trainingDim;
+      obs.segment(offset, actionDim) = policyAction;
+      offset += actionDim;
+      obs.segment(offset, 3) = ctl.velCmdRL_;
+      offset += 3;
+      obs.segment(offset, 3) = ctl.baseLinVel;
       break;
     }
     default:
@@ -420,6 +503,26 @@ bool utils::applyAction(mc_control::fsm::Controller & ctl_, const Eigen::VectorX
 
   if (static_cast<size_t>(action.size()) == ctl.dofNumber)
     fullAction = action;
+  else if(!ctl.policyJointToMcRtcIdx.empty())
+  {
+    fullAction = Eigen::VectorXd::Zero(ctl.dofNumber);
+    for(size_t i = 0; i < ctl.policyJointToMcRtcIdx.size(); ++i)
+    {
+      if(static_cast<Eigen::Index>(i) >= action.size()) {
+        mc_rtc::log::error("Action index {} out of bounds for action size {}", i, action.size());
+        break;
+      }
+      int idx = ctl.policyJointToMcRtcIdx[i];
+      if(idx < 0) {
+        continue;
+      }
+      if(idx >= fullAction.size()) {
+        mc_rtc::log::error("Robot joint index {} out of bounds for fullAction size {}", idx, fullAction.size());
+        continue;
+      }
+      fullAction(idx) = action(i);
+    }
+  }
   else
   {
     // construct the full action vector, setting the unused joints action to 0
@@ -445,9 +548,80 @@ bool utils::applyAction(mc_control::fsm::Controller & ctl_, const Eigen::VectorX
     
     // Update lastActions_
     ctl.a_before_vector = ctl.a_vector;
-    // Run new inference and update target position, scaled by action scale
-    ctl.a_vector = ctl.policySimulatorHandling_->reorderJointsFromSimulator(fullAction, ctl.dofNumber) * ctl.actionScale;
-    ctl.q_rl = ctl.q_zero_vector + ctl.a_vector;
+    // Run new inference and update target position using per-joint action scales when available.
+    ctl.a_vector = fullAction;
+    if(ctl.actionScaleVec.size() == ctl.a_vector.size())
+    {
+      ctl.a_vector = ctl.a_vector.cwiseProduct(ctl.actionScaleVec);
+    }
+    else
+    {
+      ctl.a_vector *= ctl.actionScale;
+    }
+    Eigen::VectorXd q_rl_raw = ctl.q_zero_vector + ctl.a_vector;
+    ctl.q_rl = q_rl_raw;
+    if(ctl.useFiniteDifferenceQdotTarget)
+    {
+      const double policyDt = std::max(ctl.policyPeriodMs / 1000.0, 1e-6);
+      if(!ctl.qdotTargetInitialized || ctl.q_rl_prev.size() != ctl.q_rl.size()
+         || ctl.elapsedSinceTargetUpdate.size() != ctl.q_rl.size())
+      {
+        ctl.q_rl_prev = ctl.q_rl;
+        ctl.qdot_rl_target = Eigen::VectorXd::Zero(ctl.dofNumber);
+        ctl.elapsedSinceTargetUpdate = Eigen::VectorXd::Zero(ctl.dofNumber);
+        ctl.qdotTargetInitialized = true;
+      }
+      else
+      {
+        ctl.elapsedSinceTargetUpdate.array() += policyDt;
+        const auto changed =
+          ((ctl.q_rl - ctl.q_rl_prev).cwiseAbs().array() > ctl.targetChangeEpsilon);
+        if(changed.any())
+        {
+          Eigen::ArrayXd safeDt = ctl.elapsedSinceTargetUpdate.array().max(1e-6);
+          Eigen::VectorXd estimatedVelocity =
+            ((ctl.q_rl - ctl.q_rl_prev).array() / safeDt).matrix();
+
+          if(ctl.velocityTargetLimitVec.size() == estimatedVelocity.size())
+          {
+            for(Eigen::Index i = 0; i < estimatedVelocity.size(); ++i)
+            {
+              const double limit = ctl.velocityTargetLimitVec(i);
+              if(limit > 0.0)
+              {
+                estimatedVelocity(i) = std::clamp(estimatedVelocity(i), -limit, limit);
+              }
+            }
+          }
+          else if(estimatedVelocity.size() == ctl.jointLimitsHardVel_upper.size()
+                  && estimatedVelocity.size() == ctl.jointLimitsHardVel_lower.size())
+          {
+            estimatedVelocity =
+              estimatedVelocity.cwiseMin(ctl.jointLimitsHardVel_upper).cwiseMax(ctl.jointLimitsHardVel_lower);
+          }
+
+          for(Eigen::Index i = 0; i < estimatedVelocity.size(); ++i)
+          {
+            if(changed(i))
+            {
+              ctl.qdot_rl_target(i) = estimatedVelocity(i);
+              ctl.q_rl_prev(i) = ctl.q_rl(i);
+              ctl.elapsedSinceTargetUpdate(i) = 0.0;
+            }
+          }
+        }
+      }
+    }
+    else
+    {
+      ctl.qdot_rl_target.setZero(ctl.dofNumber);
+      ctl.qdotTargetInitialized = false;
+      if(ctl.elapsedSinceTargetUpdate.size() == ctl.dofNumber)
+      {
+        ctl.elapsedSinceTargetUpdate.setZero();
+      }
+      ctl.q_rl_prev = ctl.q_rl;
+    }
 
     // For not controlled joints, use the zero position
     for (size_t i = 0; i < ctl.dofNumber; ++i)
@@ -459,7 +633,14 @@ bool utils::applyAction(mc_control::fsm::Controller & ctl_, const Eigen::VectorX
       }
     }
 
-    ctl.a_simuOrder = ctl.policySimulatorHandling_->reorderJointsToSimulator(ctl.a_vector, ctl.dofNumber);
+    if(!ctl.policyJointToMcRtcIdx.empty())
+    {
+      ctl.a_simuOrder = ctl.a_vector;
+    }
+    else
+    {
+      ctl.a_simuOrder = ctl.policySimulatorHandling_->reorderJointsToSimulator(ctl.a_vector, ctl.dofNumber);
+    }
 
     static int inferenceCounter = 0;
     inferenceCounter++;
@@ -476,11 +657,11 @@ bool utils::applyAction(mc_control::fsm::Controller & ctl_, const Eigen::VectorX
 
   auto & robot = ctl.robots()[0];;
   
-  for(size_t i = 0; i < ctl.mcRtcJointsOrder.size(); ++i)
+  for(size_t i = 0; i < ctl.jointNames.size(); ++i)
   {
-    if(robot.hasJoint(ctl.mcRtcJointsOrder[i]))
+    if(robot.hasJoint(ctl.jointNames[i]))
     {
-      auto jIndex = robot.jointIndexByName(ctl.mcRtcJointsOrder[i]);
+      auto jIndex = robot.jointIndexByName(ctl.jointNames[i]);
       q_current(i) = robot.mbc().q[jIndex][0];
       q_dot_current(i) = robot.mbc().alpha[jIndex][0];
     }
@@ -592,4 +773,3 @@ Eigen::VectorXd utils::getLatestAction(mc_control::fsm::Controller & ctl_)
   }
   return ctl.latestAction_;
 } 
-

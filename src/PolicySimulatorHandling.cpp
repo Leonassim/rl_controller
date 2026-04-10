@@ -28,6 +28,19 @@ PolicySimulatorHandling::PolicySimulatorHandling(const std::string& simulator_na
       mcRtcToSimuIdx_ = {3, 0, 9, 6, 4, 1, 10, 7, 5, 2, 11, 8};
       simuToMcRtcIdx_ = invertMapping(mcRtcToSimuIdx_);
   }
+  else if(robot_name == "RHPS1" && simulator_name == "IsaacLab")
+  {
+      // IsaacLab RHPS1 policy uses the natural actuated-joint order from mjlab:
+      // torso/head/arms first, then left leg, then right leg.
+      // The mc_rtc robot order keeps legs first and includes finger joints at the end.
+      mcRtcToSimuIdx_ = {
+          6, 7, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+          24, 25, 26, 27, 28, 29, 30, 31,
+          0, 1, 2, 3, 4, 5,
+          8, 9, 10, 11, 12, 13,
+          32, 33};
+      simuToMcRtcIdx_ = invertMapping(mcRtcToSimuIdx_);
+  }
   else {
       mc_rtc::log::error_and_throw("Unsupported simulator or robot: {} with {}, please specify a mc_rtc to simulator joint order mapping in PolicySimulatorHandling.h", simulator_name, robot_name);
   }

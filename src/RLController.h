@@ -50,17 +50,22 @@ struct RLController_DLLAPI RLController : public mc_control::fsm::Controller
   bool setPDGains(Eigen::VectorXd p_vec, Eigen::VectorXd d_vec);
   bool gainsUpdateRequired(double tol = 1e-9);
   std::pair<sva::PTransformd, Eigen::Vector3d>  createContactAnchor(const mc_rbdyn::Robot & anchorRobot);
+  Eigen::VectorXd clampTorquesToLimits(const Eigen::VectorXd & torques) const;
 
   void computeRLStateSimulated(); // Compute the state of the robot as if it was simulated with the RL policy
 
   // Task
   std::shared_ptr<mc_tasks::TorqueTask> torqueTask;
-
   std::map<std::string, std::vector<double>> torque_target; // Target torques for the torque task;
   bool useQP = true;
   bool isTorqueControl = false;
   double pd_gains_ratio = 1.0;
-  double actionScale;
+  double actionScale = 1.0;
+  Eigen::VectorXd actionScaleVec;
+  Eigen::VectorXd velocityTargetLimitVec;
+  Eigen::VectorXd elapsedSinceTargetUpdate;
+  double targetChangeEpsilon = 1e-6;
+  bool qdotTargetInitialized = false;
   double policyPeriodMs;
 
   // Robot specific data
@@ -79,6 +84,7 @@ struct RLController_DLLAPI RLController : public mc_control::fsm::Controller
 
   // Options
   bool compensateExternalForces = false;
+  bool useFiniteDifferenceQdotTarget = false;
 
   // Robot state 
   Eigen::VectorXd refAccel;
@@ -105,6 +111,12 @@ struct RLController_DLLAPI RLController : public mc_control::fsm::Controller
 
   std::vector<std::string> mcRtcJointsOrder;
   std::vector<int> usedJoints_mcRtcOrder; // Indices of the leg joints in the mc_rtc order
+  std::vector<std::string> policyJointNames;
+  std::vector<int> policyJointToMcRtcIdx;
+  std::vector<std::string> trainingJointNames;
+  std::vector<int> trainingJointToMcRtcIdx;
+  std::vector<std::string> ignoredPolicyJointNames;
+  std::vector<std::string> ignoredTrainingJointNames;
   
   Eigen::VectorXd a_simuOrder;
   std::vector<int> usedJoints_simuOrder; // Indices of the leg joints in the Simulator order
@@ -118,6 +130,8 @@ struct RLController_DLLAPI RLController : public mc_control::fsm::Controller
   
   std::chrono::steady_clock::time_point lastInferenceTime_;
   Eigen::VectorXd q_rl;  // Hold target position between inference calls
+  Eigen::VectorXd q_rl_prev;
+  Eigen::VectorXd qdot_rl_target;
   Eigen::VectorXd q_rl_simulatedMeasure;
   Eigen::VectorXd qdot_rl_simulatedMeasure;
   Eigen::VectorXd qddot_rl_simulatedMeasure;
@@ -136,8 +150,15 @@ struct RLController_DLLAPI RLController : public mc_control::fsm::Controller
   Eigen::Vector3d rpy_prev_prev; // Roll, Pitch, Yaw angles of the base
   Eigen::VectorXd legPos_prev_prev, legVel_prev_prev, legAction_prev_prev; // Leg position, velocity and action in mc_rtc order
 
+  Eigen::Vector3d baseAngVel_prev_prev_prev; // Angular velocity of the base
+  Eigen::Vector3d rpy_prev_prev_prev; // Roll, Pitch, Yaw angles of the base
+  Eigen::VectorXd legPos_prev_prev_prev, legVel_prev_prev_prev, legAction_prev_prev_prev;
+
   Eigen::Vector3d baseLinVel; // Linear velocity of the base
   Eigen::Vector3d projected_gravity;
+  Eigen::Vector3d projected_gravity_prev;
+  Eigen::Vector3d projected_gravity_prev_prev;
+  Eigen::Vector3d projected_gravity_prev_prev_prev;
 
   Eigen::Vector3d velCmdRL_;                        // Command vector [vx, vy, yaw_rate]
   double phase_;                               // Current phase for periodic gait
@@ -199,5 +220,6 @@ struct RLController_DLLAPI RLController : public mc_control::fsm::Controller
   Eigen::Vector2d rightStick = Eigen::Vector2d(0.5, 0.5); // x (UP), y (LEFT)
   double maxVelCmd;
   double maxYawCmd;
+  bool manualVelocityCommand = false;
   sva::PTransformd contact_anchor_tf;
 };

@@ -1,0 +1,22 @@
+prefix=${pcfiledir}/../..
+exec_prefix=${pcfiledir}/../..
+libdir=/home/lmoussafir/workspace/install/lib
+bindir=${pcfiledir}/../../bin
+pkglibdir=${pcfiledir}/../../lib/rl_controller
+includedir=${pcfiledir}/../../include
+datarootdir=${pcfiledir}/../../share
+pkgdatarootdir=${pcfiledir}/../../share
+docdir=${pcfiledir}/../../share/doc/rl_controller
+doxygendocdir=${pcfiledir}/../../share/doc/rl_controller/doxygen-html
+
+Name: rl_controller
+Description: 
+URL: https://github.com/Alhuuin/rl_controller
+Version: 0.0.0
+Requires: 
+Conflicts: 
+Libs: -L${libdir} 
+Libs.private: 
+Cflags:  -I${includedir}
+
+

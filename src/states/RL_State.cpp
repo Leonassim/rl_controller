@@ -17,8 +17,11 @@ void RL_State::start(mc_control::fsm::Controller & ctl_)
   }
   ctl.utils_.start_rl_state(ctl, "RL_State");
   ctl.initializeState();
-  ctl.torqueTask->target(ctl.torque_target);
-  ctl.solver().addTask(ctl.torqueTask);
+  if(ctl.useQP || ctl.isTorqueControl)
+  {
+    ctl.torqueTask->target(ctl.torque_target);
+    ctl.solver().addTask(ctl.torqueTask);
+  }
   mc_rtc::log::info("RLState started");
 }
 
@@ -26,15 +29,21 @@ bool RL_State::run(mc_control::fsm::Controller & ctl_)
 {
   auto & ctl = static_cast<RLController&>(ctl_);
   ctl.utils_.run_rl_state(ctl, "RL_State");
-  ctl.tasksComputation(ctl.q_rl);
-  ctl.torqueTask->target(ctl.torque_target);
+  if(ctl.useQP || ctl.isTorqueControl)
+  {
+    ctl.tasksComputation(ctl.q_rl);
+    ctl.torqueTask->target(ctl.torque_target);
+  }
   return false;
 }
 
 void RL_State::teardown(mc_control::fsm::Controller & ctl_)
 {
   auto & ctl = static_cast<RLController&>(ctl_);
-  ctl.solver().removeTask(ctl.torqueTask);
+  if(ctl.useQP || ctl.isTorqueControl)
+  {
+    ctl.solver().removeTask(ctl.torqueTask);
+  }
   ctl.utils_.teardown_rl_state(ctl, "RL_State");
 }
 

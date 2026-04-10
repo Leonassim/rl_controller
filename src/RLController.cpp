@@ -5,6 +5,7 @@
 #include <eigen3/Eigen/src/Core/Matrix.h>
 #include <mc_rtc/Configuration.h>
 #include <mc_rtc/gui/ArrayInput.h>
+#include <mc_rtc/gui/ArrayLabel.h>
 #include <mc_rtc/gui/NumberSlider.h>
 #include <mc_rtc/gui/Transform.h>
 #include <mc_rtc/logging.h>
@@ -141,11 +142,18 @@ RLController::RLController(mc_rbdyn::RobotModulePtr rm, double dt, const mc_rtc:
 
 bool RLController::run()
 {
-  // Test joystick inputs
-  if(datastore().has("Joystick::connected") && datastore().get<bool>("Joystick::connected"))
-    RLuseJoyStickInputs();
-  else
-    RLuseKeyboardInputs();
+  if(!manualVelocityCommand)
+  {
+    // Test joystick inputs
+    if(datastore().has("Joystick::connected") && datastore().get<bool>("Joystick::connected"))
+    {
+      RLuseJoyStickInputs();
+    }
+    else
+    {
+      RLuseKeyboardInputs();
+    }
+  }
   
   counter += timeStep;
   if(robotName == "H1")
@@ -172,10 +180,30 @@ bool RLController::run()
   robot().forwardAcceleration();
   if(!useQP) // Run RL without taking the QP into account
   {
+    mc_rtc::log::info("Running RL control without QP");
     q_cmd = q_rl; // Use the RL position as the commanded position
-    tau_cmd = (pd_gains_ratio * kp_vector).cwiseProduct(q_rl - currentPos) - (pd_gains_ratio * kd_vector).cwiseProduct(currentVel);
-    computeRLStateSimulated();
-    updateRobotCmdAfterQP();
+    tau_cmd =
+      (pd_gains_ratio * kp_vector).cwiseProduct(q_rl - currentPos)
+      + (pd_gains_ratio * kd_vector).cwiseProduct(qdot_rl_target - currentVel);
+    tau_cmd = clampTorquesToLimits(tau_cmd);
+
+
+    auto q = robot().mbc().q;
+    auto alpha = robot().mbc().alpha;
+    
+    size_t i = 0;
+    for (const auto &joint_name : jointNames)
+    {
+      q[robot().jointIndexByName(joint_name)][0] = q_cmd[i];
+      alpha[robot().jointIndexByName(joint_name)][0] = qdot_rl_target[static_cast<Eigen::Index>(i)];
+        // (i < static_cast<size_t>(qdot_rl_target.size())) ? qdot_rl_target[static_cast<Eigen::Index>(i)] : 0.0;
+      i++;
+    }
+    // Update q and qdot for position control
+    robot().mbc().q = q;
+    robot().mbc().alpha = alpha;
+    // computeRLStateSimulated();
+    // updateRobotCmdAfterQP();
     return true;
   }
   // Use QP
@@ -339,12 +367,15 @@ void RLController::switchPolicy(int policyIndex, const mc_rtc::Configuration & c
   std::map<std::string, double> kp = config("policies")[currentPolicyIndex]("kp");
   std::map<std::string, double> kd = config("policies")[currentPolicyIndex]("kd");
 
-  for(size_t i = 0; i < dofNumber; ++i) {
-    const auto & jName = robot().mb().joint(static_cast<int>(i + 1)).name();  // +1 to skip Root
-    if(kp.count(jName)) {
+  for(size_t i = 0; i < jointNames.size(); ++i)
+  {
+    const auto & jName = jointNames[i];
+    if(kp.count(jName))
+    {
       kp_vector(i) = kp[jName];
     }
-    if(kd.count(jName)) {
+    if(kd.count(jName))
+    {
       kd_vector(i) = kd[jName];
     }
   }
@@ -363,7 +394,10 @@ void RLController::tasksComputation(Eigen::VectorXd & currentTargetPosition)
   auto tau = real_robot.jointTorques();
   currentTau = Eigen::VectorXd::Map(tau.data(), tau.size());
 
-  tau_d = (pd_gains_ratio * kp_vector).cwiseProduct(currentTargetPosition - currentPos) - (pd_gains_ratio * kd_vector).cwiseProduct(currentVel);
+  tau_d =
+    (pd_gains_ratio * kp_vector).cwiseProduct(currentTargetPosition - currentPos)
+    + (pd_gains_ratio * kd_vector).cwiseProduct(qdot_rl_target - currentVel);
+  tau_d = clampTorquesToLimits(tau_d);
    
   size_t i = 0;
   for (const auto &joint_name : jointNames)
@@ -371,6 +405,15 @@ void RLController::tasksComputation(Eigen::VectorXd & currentTargetPosition)
     torque_target[joint_name][0] = tau_d[i];
     i++;
   }  
+}
+
+Eigen::VectorXd RLController::clampTorquesToLimits(const Eigen::VectorXd & torques) const
+{
+  if(torques.size() != jointLimitsHardTau_upper.size() || torques.size() != jointLimitsHardTau_lower.size())
+  {
+    return torques;
+  }
+  return torques.cwiseMin(jointLimitsHardTau_upper).cwiseMax(jointLimitsHardTau_lower);
 }
 
 void RLController::updateRobotCmdAfterQP()
@@ -391,8 +434,12 @@ void RLController::updateRobotCmdAfterQP()
   for (const auto &joint_name : jointNames)
   {
     q[robot().jointIndexByName(joint_name)][0] = q_cmd[i];
-    alpha[robot().jointIndexByName(joint_name)][0] = 0.0;
-    tau[robot().jointIndexByName(joint_name)][0] = tau_cmd[i];
+    alpha[robot().jointIndexByName(joint_name)][0] =
+      (i < static_cast<size_t>(qdot_rl_target.size())) ? qdot_rl_target[static_cast<Eigen::Index>(i)] : 0.0;
+    if(isTorqueControl)
+    {
+      tau[robot().jointIndexByName(joint_name)][0] = tau_cmd[i];
+    }
     i++;
   }
 
@@ -402,11 +449,11 @@ void RLController::updateRobotCmdAfterQP()
 
   // Update q and qdot for position control
   robot().mbc().q = q;
-  robot().mbc().alpha = alpha; // For RL policy qdot ref = 0
-  // Update joint torques for torque control
-  robot().mbc().jointTorque = tau;
-  // Both are always updated despite they are not used by the robot
-  // They are still used by the QP
+  robot().mbc().alpha = alpha;
+  if(isTorqueControl)
+  {
+    robot().mbc().jointTorque = tau;
+  }
 }
 
 void RLController::computeInversePD()
@@ -429,7 +476,7 @@ void RLController::computeInversePD()
     extTorques = extTorqueSensor.torques();
   }
   Eigen::VectorXd tau_cmd_w_floatingBase = M_w_floatingBase*ddot_qp_w_floatingBase + Cg_w_floatingBase - extTorques;
-  tau_cmd = tau_cmd_w_floatingBase.tail(dofNumber);
+  tau_cmd = clampTorquesToLimits(tau_cmd_w_floatingBase.tail(dofNumber));
 
   Eigen::VectorXd tau_rl_w_floating_base = Eigen::VectorXd::Zero(robot().mb().nrDof());
   tau_rl_w_floating_base.tail(dofNumber) = tau_rl;
@@ -457,7 +504,10 @@ void RLController::computeRLStateSimulated()
     auto extTorqueSensor = robot().device<mc_rbdyn::VirtualTorqueSensor>("ExtTorquesVirtSensor");
     extTorques = extTorqueSensor.torques();
   }
-  tau_rl = (pd_gains_ratio * kp_vector).cwiseProduct(q_rl - currentPos) - (pd_gains_ratio * kd_vector).cwiseProduct(currentVel);
+  tau_rl =
+    (pd_gains_ratio * kp_vector).cwiseProduct(q_rl - currentPos)
+    + (pd_gains_ratio * kd_vector).cwiseProduct(qdot_rl_target - currentVel);
+  tau_rl = clampTorquesToLimits(tau_rl);
   Eigen::VectorXd tau_rl_w_floating_base = Eigen::VectorXd::Zero(robot().mb().nrDof());
   tau_rl_w_floating_base.tail(dofNumber) = tau_rl;
   Eigen::VectorXd content = tau_rl_w_floating_base + extTorques - Cg_w_floatingBase; // Add the external torques to the desired torques
@@ -574,6 +624,24 @@ void RLController::addLog()
   logger().addLogEntry("RLController_currentPolicy", [this]() { 
     return std::to_string(currentPolicyIndex) + ": " + policyPaths[currentPolicyIndex]; 
   });
+
+  // Per-joint named logs make mc_log_ui easier to read than raw vector indices.
+  for(size_t i = 0; i < jointNames.size(); ++i)
+  {
+    const auto jointName = jointNames[i];
+    logger().addLogEntry("RLController_joint_" + jointName + "_currentPos",
+                         [this, i]() { return currentPos(static_cast<Eigen::Index>(i)); });
+    logger().addLogEntry("RLController_joint_" + jointName + "_q_rl",
+                         [this, i]() { return q_rl(static_cast<Eigen::Index>(i)); });
+    logger().addLogEntry("RLController_joint_" + jointName + "_q_cmd",
+                         [this, i]() { return q_cmd(static_cast<Eigen::Index>(i)); });
+    logger().addLogEntry("RLController_joint_" + jointName + "_tau_d",
+                         [this, i]() { return tau_d(static_cast<Eigen::Index>(i)); });
+    logger().addLogEntry("RLController_joint_" + jointName + "_tau_cmd",
+                         [this, i]() { return tau_cmd(static_cast<Eigen::Index>(i)); });
+    logger().addLogEntry("RLController_joint_" + jointName + "_action",
+                         [this, i]() { return a_vector(static_cast<Eigen::Index>(i)); });
+  }
 }
 
 void RLController::addGui(const mc_rtc::Configuration & config)
@@ -583,6 +651,30 @@ void RLController::addGui(const mc_rtc::Configuration & config)
   // Add a button to change the velocity command
   gui()->addElement({"RLController", "Policy"},
   mc_rtc::gui::ArrayInput("Velocity Command RL", {"X", "Y", "Yaw"}, velCmdRL_));
+  gui()->addElement({"RLController", "Policy"},
+  mc_rtc::gui::ArrayLabel("Current Action", [this]() { return std::vector<double>(currentAction_.data(), currentAction_.data() + currentAction_.size()); }));
+  gui()->addElement({"RLController", "Policy"},
+  mc_rtc::gui::ArrayLabel("Latest Action", [this]() { return std::vector<double>(latestAction_.data(), latestAction_.data() + latestAction_.size()); }));
+  gui()->addElement({"RLController", "Policy"},
+  mc_rtc::gui::ArrayLabel("Applied Action", [this]() { return std::vector<double>(a_vector.data(), a_vector.data() + a_vector.size()); }));
+  gui()->addElement({"RLController", "Policy"},
+  mc_rtc::gui::ArrayLabel("Target Q RL", [this]() { return std::vector<double>(q_rl.data(), q_rl.data() + q_rl.size()); }));
+  gui()->addElement({"RLController", "Policy"},
+  mc_rtc::gui::ArrayLabel("Current Pos", [this]() { return std::vector<double>(currentPos.data(), currentPos.data() + currentPos.size()); }));
+  gui()->addElement({"RLController", "Policy"},
+  mc_rtc::gui::ArrayLabel("Q Cmd", [this]() { return std::vector<double>(q_cmd.data(), q_cmd.data() + q_cmd.size()); }));
+  gui()->addElement({"RLController", "Policy"},
+  mc_rtc::gui::ArrayLabel("Tau D", [this]() { return std::vector<double>(tau_d.data(), tau_d.data() + tau_d.size()); }));
+  gui()->addElement({"RLController", "Policy"},
+  mc_rtc::gui::ArrayLabel("Tau Cmd", [this]() { return std::vector<double>(tau_cmd.data(), tau_cmd.data() + tau_cmd.size()); }));
+  gui()->addElement({"RLController", "Observation"},
+  mc_rtc::gui::ArrayLabel("Base Angular Velocity", [this]() { return std::vector<double>(baseAngVel.data(), baseAngVel.data() + baseAngVel.size()); }));
+  gui()->addElement({"RLController", "Observation"},
+  mc_rtc::gui::ArrayLabel("Projected Gravity", [this]() { return std::vector<double>(projected_gravity.data(), projected_gravity.data() + projected_gravity.size()); }));
+  gui()->addElement({"RLController", "Observation"},
+  mc_rtc::gui::ArrayLabel("Base Linear Velocity", [this]() { return std::vector<double>(baseLinVel.data(), baseLinVel.data() + baseLinVel.size()); }));
+  gui()->addElement({"RLController", "Observation"},
+  mc_rtc::gui::ArrayLabel("Current Observation", [this]() { return std::vector<double>(currentObservation_.data(), currentObservation_.data() + currentObservation_.size()); }));
   // Add a button to change the speed multiplier for joystick
   gui()->addElement({"RLController", "Policy"},
   mc_rtc::gui::NumberInput("Max Vel via Joystick", maxVelCmd));
@@ -659,9 +751,68 @@ void RLController::initializeRobot(const mc_rtc::Configuration & config)
 {
   // get the joints order (urdf) depending on the robot used
   robotName = config("policies")[currentPolicyIndex]("robot_name", std::string("H1"));
-  auto mcRtcJointsOrder = config("Robot")(robotName)("mc_rtc_joints_order");
-
-  dofNumber = robot().mb().nrDof() - 6; // Remove the floating base part (6 DoF)
+  mcRtcJointsOrder = config("Robot")(robotName)("mc_rtc_joints_order");
+  const auto refJointOrder = robot().refJointOrder();
+  jointNames = refJointOrder;
+  if(!mcRtcJointsOrder.empty())
+  {
+    bool validConfiguredOrder = true;
+    for(const auto & jointName : mcRtcJointsOrder)
+    {
+      if(!robot().hasJoint(jointName))
+      {
+        mc_rtc::log::error(
+          "[RLController] Configured mc_rtc_joints_order joint {} does not exist on robot {}",
+          jointName, robot().name());
+        validConfiguredOrder = false;
+      }
+    }
+    if(validConfiguredOrder)
+    {
+      jointNames = mcRtcJointsOrder;
+      if(jointNames != refJointOrder)
+      {
+        std::string cfgOrder = "[";
+        for(size_t i = 0; i < jointNames.size(); ++i)
+        {
+          if(i > 0) cfgOrder += ", ";
+          cfgOrder += jointNames[i];
+        }
+        cfgOrder += "]";
+        std::string refOrder = "[";
+        for(size_t i = 0; i < refJointOrder.size(); ++i)
+        {
+          if(i > 0) refOrder += ", ";
+          refOrder += refJointOrder[i];
+        }
+        refOrder += "]";
+        mc_rtc::log::warning(
+          "[RLController] Using configured mc_rtc_joints_order for {} instead of robot().refJointOrder(). Configured={}, ref={}",
+          robotName, cfgOrder, refOrder);
+      }
+      else
+      {
+        mc_rtc::log::info(
+          "[RLController] mc_rtc_joints_order for {} matches robot().refJointOrder()",
+          robotName);
+      }
+    }
+    else
+    {
+      mc_rtc::log::warning(
+        "[RLController] Falling back to robot().refJointOrder() for {} because mc_rtc_joints_order is invalid",
+        robotName);
+    }
+  }
+  else
+  {
+    mc_rtc::log::warning(
+      "[RLController] No mc_rtc_joints_order configured for {}, using robot().refJointOrder()",
+      robotName);
+  }
+  dofNumber = jointNames.size();
+  dofNumber_with_floatingBase = robot().mb().nrDof();
+  torque_target.clear();
 
   auto & real_robot = realRobot(robots()[0].name());
 
@@ -678,9 +829,9 @@ void RLController::initializeRobot(const mc_rtc::Configuration & config)
   jointLimitsHardTau_upper = Eigen::VectorXd::Zero(dofNumber);
   jointLimitsHardTau_lower = Eigen::VectorXd::Zero(dofNumber);
 
-  for (size_t i = 0 ; i < robot().refJointOrder().size() ; i++)
+  for (size_t i = 0 ; i < jointNames.size() ; i++)
   {
-    const std::string & jname = robot().refJointOrder()[i];
+    const std::string & jname = jointNames[i];
     auto mcJointId = robot().jointIndexByName(jname);
     if (robot().mbc().q[mcJointId].empty())
       continue;
@@ -705,6 +856,11 @@ void RLController::initializeRobot(const mc_rtc::Configuration & config)
   mc_rtc::log::info("[RLController] Joint limits vel lower: {}", jointLimitsVel_lower.transpose());
   refAccel = Eigen::VectorXd::Zero(dofNumber); // TVM
   q_rl = Eigen::VectorXd::Zero(dofNumber);
+  q_rl_prev = Eigen::VectorXd::Zero(dofNumber);
+  qdot_rl_target = Eigen::VectorXd::Zero(dofNumber);
+  velocityTargetLimitVec = Eigen::VectorXd::Constant(dofNumber, -1.0);
+  elapsedSinceTargetUpdate = Eigen::VectorXd::Zero(dofNumber);
+  qdotTargetInitialized = false;
   q_rl_simulatedMeasure = Eigen::VectorXd::Zero(dofNumber);
   qdot_rl_simulatedMeasure = Eigen::VectorXd::Zero(dofNumber);
   qddot_rl_simulatedMeasure = Eigen::VectorXd::Zero(dofNumber);
@@ -730,31 +886,35 @@ void RLController::initializeRobot(const mc_rtc::Configuration & config)
   std::map<std::string, double> kp = config("policies")[currentPolicyIndex]("kp");
   std::map<std::string, double> kd = config("policies")[currentPolicyIndex]("kd");
   // Get the default posture target from the robot's posture task
-  std::shared_ptr<mc_tasks::PostureTask> FSMPostureTask = getPostureTask(robot().name());
-  auto posture = FSMPostureTask->posture();
-  size_t i = 0;
-  std::vector<std::string> joint_names;
-  joint_names.reserve(robot().mb().joints().size());
-  
-  for (const auto &j : robot().mb().joints()) {
-      const std::string &joint_name = j.name();
-      if(j.type() == rbd::Joint::Type::Rev)
-      {
-        jointNames.emplace_back(joint_name);  
-        if (const auto &t = posture[robot().jointIndexByName(joint_name)]; !t.empty()) {
-            kp_vector[i] = kp.at(joint_name);
-            kd_vector[i] = kd.at(joint_name);
-            q_rl[i] = t[0];
-            q_zero_vector[i] = t[0];
-            torque_target[joint_name] = {0.0};
-            mc_rtc::log::info("[RLController] Joint {}: currentTargetPosition {}, kp {}, kd {}", joint_name, q_rl[i], kp_vector[i], kd_vector[i]);
-            i++;
-        }
-      }
+  auto rlPostureTask = getPostureTask(robot().name());
+  auto posture = rlPostureTask->posture();
+  for(size_t i = 0; i < jointNames.size(); ++i)
+  {
+    const auto & joint_name = jointNames[i];
+    const auto jointIndex = robot().jointIndexByName(joint_name);
+    const auto & t = posture[jointIndex];
+
+    if(kp.count(joint_name))
+    {
+      kp_vector[i] = kp.at(joint_name);
+    }
+    if(kd.count(joint_name))
+    {
+      kd_vector[i] = kd.at(joint_name);
+    }
+    if(!t.empty())
+    {
+      q_rl[i] = t[0];
+      q_zero_vector[i] = t[0];
+    }
+    torque_target[joint_name] = {0.0};
+    mc_rtc::log::info(
+      "[RLController] Joint {}: currentTargetPosition {}, kp {}, kd {}",
+      joint_name, q_rl[i], kp_vector[i], kd_vector[i]);
   }
   current_kp = kp_vector;
   current_kd = kd_vector;
-  solver().removeTask(FSMPostureTask);
+  solver().removeTask(rlPostureTask);
   if(!datastore().has("anchorFrameFunction") && robotName == "H1")
   {
     datastore().make_call("anchorFrameFunction", [this](const mc_rbdyn::Robot & real_robot) {return createContactAnchor(real_robot);});
@@ -796,6 +956,8 @@ void RLController::initializeRLPolicy(const mc_rtc::Configuration & config)
   std::string baseName;
   if(robotName == "H1")
     baseName = "pelvis";
+  else if(robotName == "RHPS1")
+    baseName = "BODY";
   else if(robotName == "Go2")
     baseName = "base";
   else
@@ -830,10 +992,22 @@ void RLController::initializeRLPolicy(const mc_rtc::Configuration & config)
   legVel_prev_prev = Eigen::VectorXd::Zero(vect_size);
   legAction_prev_prev = Eigen::VectorXd::Zero(vect_size);
 
+  baseAngVel_prev_prev_prev = Eigen::Vector3d::Zero();
+  rpy_prev_prev_prev = Eigen::Vector3d::Zero();
+  legPos_prev_prev_prev = Eigen::VectorXd::Zero(vect_size);
+  legVel_prev_prev_prev = Eigen::VectorXd::Zero(vect_size);
+  legAction_prev_prev_prev = Eigen::VectorXd::Zero(vect_size);
+
   a_simuOrder = Eigen::VectorXd::Zero(dofNumber);
+  projected_gravity = Eigen::Vector3d::Zero();
+  projected_gravity_prev = Eigen::Vector3d::Zero();
+  projected_gravity_prev_prev = Eigen::Vector3d::Zero();
+  projected_gravity_prev_prev_prev = Eigen::Vector3d::Zero();
 
   mc_rtc::log::info("Reference position initialized with {} joints", q_zero_vector.size());
   q_rl = q_zero_vector;  // Start with reference position
+  q_rl_prev = q_zero_vector;
+  qdot_rl_target = Eigen::VectorXd::Zero(dofNumber);
   
   useAsyncInference_ = config("use_async_inference", true);
   mc_rtc::log::info("Async RL inference: {}", useAsyncInference_ ? "enabled" : "disabled");
@@ -877,6 +1051,77 @@ void RLController::configRL(const mc_rtc::Configuration & config)
 
   // get list of used joints from config
   usedJoints_mcRtcOrder = config("policies")[currentPolicyIndex]("used_joints_index", std::vector<int>{});
+  policyJointNames = config("policies")[currentPolicyIndex]("policy_joint_names", std::vector<std::string>{});
+  policyJointToMcRtcIdx.clear();
+  ignoredPolicyJointNames.clear();
+  trainingJointNames = config("policies")[currentPolicyIndex](
+    "training_joint_names", std::vector<std::string>{});
+  trainingJointToMcRtcIdx.clear();
+  ignoredTrainingJointNames.clear();
+  if(!policyJointNames.empty())
+  {
+    policyJointToMcRtcIdx.reserve(policyJointNames.size());
+    for(const auto & jointName : policyJointNames)
+    {
+      auto it = std::find(jointNames.begin(), jointNames.end(), jointName);
+      if(it == jointNames.end())
+      {
+        mc_rtc::log::warning("Policy joint {} not found on robot {}, it will be zero-padded", jointName, robotName);
+        policyJointToMcRtcIdx.push_back(-1);
+        ignoredPolicyJointNames.push_back(jointName);
+      }
+      else
+      {
+        policyJointToMcRtcIdx.push_back(static_cast<int>(std::distance(jointNames.begin(), it)));
+      }
+    }
+  }
+  if(!trainingJointNames.empty())
+  {
+    trainingJointToMcRtcIdx.reserve(trainingJointNames.size());
+    for(const auto & jointName : trainingJointNames)
+    {
+      auto it = std::find(jointNames.begin(), jointNames.end(), jointName);
+      if(it == jointNames.end())
+      {
+        mc_rtc::log::warning(
+          "Training observation joint {} not found on robot {}, it will be zero-padded",
+          jointName, robotName);
+        trainingJointToMcRtcIdx.push_back(-1);
+        ignoredTrainingJointNames.push_back(jointName);
+      }
+      else
+      {
+        trainingJointToMcRtcIdx.push_back(static_cast<int>(std::distance(jointNames.begin(), it)));
+      }
+    }
+  }
+  if(!ignoredPolicyJointNames.empty())
+  {
+    std::string ignored = "[";
+    for(size_t i = 0; i < ignoredPolicyJointNames.size(); ++i)
+    {
+      if(i > 0) ignored += ", ";
+      ignored += ignoredPolicyJointNames[i];
+    }
+    ignored += "]";
+    mc_rtc::log::warning(
+      "[RLController] Policy outputs ignored on {} because the robot does not have these joints: {}",
+      robotName, ignored);
+  }
+  if(!ignoredTrainingJointNames.empty())
+  {
+    std::string ignored = "[";
+    for(size_t i = 0; i < ignoredTrainingJointNames.size(); ++i)
+    {
+      if(i > 0) ignored += ", ";
+      ignored += ignoredTrainingJointNames[i];
+    }
+    ignored += "]";
+    mc_rtc::log::warning(
+      "[RLController] Training observation joints zero-padded on {} because the robot does not have them: {}",
+      robotName, ignored);
+  }
   if(!usedJoints_mcRtcOrder.empty())
   {
     std::string jointsStr = "[";
@@ -904,9 +1149,79 @@ void RLController::configRL(const mc_rtc::Configuration & config)
   }
   maxVelCmd = config("policies")[currentPolicyIndex]("speed_multiplier_joystick", 0.6);
   maxYawCmd = config("policies")[currentPolicyIndex]("max_yaw_joystick", 0.7);
+  manualVelocityCommand = config("policies")[currentPolicyIndex]("manual_velocity_command", false);
 
   actionScale = config("policies")[currentPolicyIndex]("action_scale", 1.0);
+  actionScaleVec = Eigen::VectorXd::Constant(dofNumber, actionScale);
+  velocityTargetLimitVec = Eigen::VectorXd::Constant(dofNumber, -1.0);
+  auto policyConfig = config("policies")[currentPolicyIndex];
+  if(policyConfig.has("action_scale_vector"))
+  {
+    std::vector<double> actionScaleVectorCfg = policyConfig("action_scale_vector");
+    if(actionScaleVectorCfg.size() == dofNumber)
+    {
+      actionScaleVec = Eigen::Map<const Eigen::VectorXd>(
+        actionScaleVectorCfg.data(), static_cast<Eigen::Index>(actionScaleVectorCfg.size()));
+      mc_rtc::log::info("Loaded per-joint action scale vector with {} entries", actionScaleVectorCfg.size());
+    }
+    else if(!policyJointToMcRtcIdx.empty() && actionScaleVectorCfg.size() == policyJointToMcRtcIdx.size())
+    {
+      actionScaleVec = Eigen::VectorXd::Constant(dofNumber, actionScale);
+      for(size_t i = 0; i < policyJointToMcRtcIdx.size(); ++i)
+      {
+        int idx = policyJointToMcRtcIdx[i];
+        if(idx >= 0 && idx < actionScaleVec.size())
+        {
+          actionScaleVec(idx) = actionScaleVectorCfg[i];
+        }
+      }
+      mc_rtc::log::info(
+        "Loaded per-policy-joint action scale vector with {} entries and projected it on {} robot joints",
+        actionScaleVectorCfg.size(), dofNumber);
+    }
+    else
+    {
+      mc_rtc::log::warning(
+        "Ignoring action_scale_vector with size {} (expected {})",
+        actionScaleVectorCfg.size(), dofNumber);
+    }
+  }
+  targetChangeEpsilon = policyConfig("target_change_epsilon", 1e-6);
+  if(policyConfig.has("velocity_target_limit_vector"))
+  {
+    std::vector<double> velocityTargetLimitCfg = policyConfig("velocity_target_limit_vector");
+    if(velocityTargetLimitCfg.size() == dofNumber)
+    {
+      velocityTargetLimitVec = Eigen::Map<const Eigen::VectorXd>(
+        velocityTargetLimitCfg.data(), static_cast<Eigen::Index>(velocityTargetLimitCfg.size()));
+    }
+    else if(!policyJointToMcRtcIdx.empty() && velocityTargetLimitCfg.size() == policyJointToMcRtcIdx.size())
+    {
+      velocityTargetLimitVec = Eigen::VectorXd::Constant(dofNumber, -1.0);
+      for(size_t i = 0; i < policyJointToMcRtcIdx.size(); ++i)
+      {
+        int idx = policyJointToMcRtcIdx[i];
+        if(idx >= 0 && idx < velocityTargetLimitVec.size())
+        {
+          velocityTargetLimitVec(idx) = velocityTargetLimitCfg[i];
+        }
+      }
+    }
+    else
+    {
+      mc_rtc::log::warning(
+        "Ignoring velocity_target_limit_vector with size {} (expected {})",
+        velocityTargetLimitCfg.size(), dofNumber);
+    }
+  }
+  else if(policyConfig.has("velocity_target_limit"))
+  {
+    const double velocityTargetLimit = policyConfig("velocity_target_limit", -1.0);
+    velocityTargetLimitVec = Eigen::VectorXd::Constant(dofNumber, velocityTargetLimit);
+  }
   policyPeriodMs = config("policies")[currentPolicyIndex]("policy_period_ms", 20.0);
+  useFiniteDifferenceQdotTarget =
+    config("policies")[currentPolicyIndex]("use_finite_difference_qdot_target", false);
 }
 
 std::tuple<Eigen::VectorXd, Eigen::VectorXd> RLController::getPDGains()

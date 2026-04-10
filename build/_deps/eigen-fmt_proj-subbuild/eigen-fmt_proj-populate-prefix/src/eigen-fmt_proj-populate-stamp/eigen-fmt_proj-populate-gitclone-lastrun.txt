@@ -1,0 +1,15 @@
+# This is a generated file and its contents are an internal implementation detail.
+# The download step will be re-executed if anything in this file changes.
+# No other meaning or use of this file is supported.
+
+method=git
+command=/usr/bin/cmake;-DCMAKE_MESSAGE_LOG_LEVEL=VERBOSE;-P;/home/lmoussafir/controller/rl_controller/build/_deps/eigen-fmt_proj-subbuild/eigen-fmt_proj-populate-prefix/tmp/eigen-fmt_proj-populate-gitclone.cmake
+source_dir=/home/lmoussafir/controller/rl_controller/build/_deps/eigen-fmt_proj-src
+work_dir=/home/lmoussafir/controller/rl_controller/build/_deps
+repository=https://gite.lirmm.fr/rpc/utils/eigen-fmt
+remote=origin
+init_submodules=TRUE
+recurse_submodules=--recursive
+submodules=
+CMP0097=NEW
+      
